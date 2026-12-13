@@ -236,7 +236,7 @@ fn help_for_an_unknown_command_hides_a_url_with_a_quote_in_it() {
     ] {
         // Control: the argument carries the key, so its absence below means something.
         assert!(url.contains(key), "{url}");
-        let call = run(&["help", url.as_str()]);
+        let call = run(["help", url.as_str()]);
         let error = call.error();
         assert_eq!(error["code"], "USAGE", "{url}");
         assert!(!call.stdout.contains(key), "{url}: {}", call.stdout);
