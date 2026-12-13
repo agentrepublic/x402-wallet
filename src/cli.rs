@@ -258,7 +258,7 @@ mod tests {
     #[test]
     fn amounts_are_digits_with_an_optional_fraction_within_the_decimals() {
         let max = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
-        let cases: [(&str, u8, Option<U256>); 14] = [
+        let cases: [(&str, u8, Option<U256>); 19] = [
             ("1.5", 6, Some(U256::from(1_500_000))),
             ("0.000001", 6, Some(U256::from(1))),
             ("0.0000001", 6, None),
@@ -270,6 +270,12 @@ mod tests {
             (" 1", 6, None),
             ("1.", 6, None),
             (".5", 6, None),
+            // Forms that the number parser behind the digit check would take.
+            ("+1", 6, None),
+            ("0x10", 6, None),
+            ("0b1", 6, None),
+            ("1_000", 6, None),
+            ("1.5_0", 6, None),
             (max, 0, Some(U256::MAX)),
             (
                 "115792089237316195423570985008687907853269984665640564039457584007913129639936",
