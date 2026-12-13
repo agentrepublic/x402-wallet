@@ -108,11 +108,7 @@ fn check_envelope_and_exit_code(output: Output) -> Call {
     if call.is_ok() {
         assert_eq!(call.exit_code, Some(0), "ok: true needs exit code 0");
     } else {
-        assert!(
-            call.exit_code.is_some_and(|code| code != 0),
-            "ok: false needs a non-zero exit code, got {:?}",
-            call.exit_code
-        );
+        assert_eq!(call.exit_code, Some(1), "ok: false needs exit code 1");
     }
     call
 }
