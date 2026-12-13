@@ -1,0 +1,25 @@
+[package]
+name = "x402-wallet"
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.94.1"
+description = "A command-line wallet for AI agents that pays x402 resources in USDC on Base"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/agentrepublic/x402-wallet"
+readme = "README.md"
+
+[dependencies]
+alloy-primitives = { version = "1.7.3", default-features = false, features = ["std"] }
+clap = { version = "4.6.10", default-features = false, features = ["std", "help", "usage", "error-context"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
