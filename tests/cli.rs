@@ -226,3 +226,25 @@ fn usage_errors_do_not_repeat_the_secrets_of_a_url() {
         );
     }
 }
+
+#[test]
+fn help_for_an_unknown_command_hides_a_url_with_a_quote_in_it() {
+    let key = "k3y0nly4test";
+    for url in [
+        format!("https://user:p'{key}@rpc.example.org/v2/{key}"),
+        format!("HTTP://rpc.example.org/v2/it's/{key}?auth={key}"),
+    ] {
+        // Control: the argument carries the key, so its absence below means something.
+        assert!(url.contains(key), "{url}");
+        let call = run(&["help", url.as_str()]);
+        let error = call.error();
+        assert_eq!(error["code"], "USAGE", "{url}");
+        assert!(!call.stdout.contains(key), "{url}: {}", call.stdout);
+        assert!(!call.stderr.contains(key), "{url}: {}", call.stderr);
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.to_ascii_lowercase().contains("://rpc.example.org"),
+            "{url}: {message}"
+        );
+    }
+}

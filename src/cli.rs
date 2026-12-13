@@ -99,7 +99,9 @@ fn help(name: Option<&str>) -> Response {
                 return Response::failure(Failure::new(
                     ErrorCode::Usage,
                     // The name is an argument; it may be an RPC URL with an access key.
-                    shown_argument(&format!("unknown command '{name}'")),
+                    // A URL is hidden before the quotes go around it, because a quote
+                    // is valid inside a URL and would end the hiding too early.
+                    shown_argument(&format!("unknown command '{}'", shown_name(name))),
                     format!("run: {NAME} help"),
                 ));
             }
@@ -128,6 +130,16 @@ fn parse_failure(error: &clap::Error) -> Response {
 /// query or user part of URLs.
 fn shown_argument(text: &str) -> String {
     output::hide_urls(text)
+}
+
+/// The name given to `help`, with a URL reduced to its scheme and host.
+fn shown_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        output::rpc_endpoint_for_display(name).unwrap_or_else(|| "<url>".to_owned())
+    } else {
+        name.to_owned()
+    }
 }
 
 fn version() -> Value {
