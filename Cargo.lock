@@ -3075,6 +3075,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
