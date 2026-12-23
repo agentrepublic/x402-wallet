@@ -221,6 +221,15 @@ fn read_key_file(file: &Path) -> Result<Option<PrivateKeySigner>, KeyError> {
     Ok(Some(signer))
 }
 
+/// The directory that holds `path`. The parent of a relative path with one
+/// component is empty; the directory is then the current one.
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 /// Creates the data directory with mode 0700 unless it exists. Returns
 /// whether this call created it. An existing directory keeps its mode.
 fn create_home(home: &Path) -> Result<bool, KeyError> {
@@ -229,9 +238,7 @@ fn create_home(home: &Path) -> Result<bool, KeyError> {
             // The umask can clear bits of the mode given to mkdir.
             fs::set_permissions(home, Permissions::from_mode(DIR_MODE))
                 .map_err(io_error("set the mode of the data directory", home))?;
-            if let Some(parent) = home.parent() {
-                sync_dir(parent)?;
-            }
+            sync_dir(parent_dir(home))?;
             Ok(true)
         }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -407,6 +414,21 @@ mod tests {
         for text in &rejected {
             assert!(parse_key(text).is_none(), "{text:?}");
         }
+    }
+
+    #[test]
+    fn parent_of_a_one_component_path_is_the_current_directory() {
+        for (path, parent) in [
+            ("wallet", "."),
+            ("dir/wallet", "dir"),
+            ("./wallet", "."),
+            ("/wallet", "/"),
+            ("/dir/wallet", "/dir"),
+        ] {
+            assert_eq!(parent_dir(Path::new(path)), Path::new(parent), "{path}");
+        }
+        // What `create_home` does with it: the directory can be flushed.
+        sync_dir(parent_dir(Path::new("wallet"))).unwrap();
     }
 
     #[test]
