@@ -156,6 +156,23 @@ fn a_failed_block_or_chain_id_moves_on_as_well() {
 }
 
 #[test]
+fn a_result_beside_an_error_of_null_is_an_answer() {
+    let state = Usdc::new(network("base").usdc, 1, 111);
+    let stub = Stub::start(move |request| {
+        let reply = match request.method.as_str() {
+            "eth_chainId" => Reply::Result(json!("0x2105")),
+            _ => state.answer(&OWNER.to_string(), request),
+        };
+        let Reply::Result(result) = reply else {
+            return reply;
+        };
+        let body = json!({"jsonrpc": "2.0", "id": 1, "result": result, "error": null});
+        Reply::Http(200, body.to_string(), Vec::new())
+    });
+    assert_eq!(balance(&mut client(&[&stub])), Ok(U256::from(111)));
+}
+
+#[test]
 fn a_later_set_starts_where_the_last_one_succeeded() {
     let first = failing_call(|| Reply::Http(429, String::new(), Vec::new()));
     let second = node(network("base"), 2, 222);

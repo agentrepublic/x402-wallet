@@ -220,7 +220,8 @@ impl Reader<'_> {
             .map_err(|error| transport_reason(&error))?;
         let answer: Value =
             serde_json::from_str(&text).map_err(|_| "the answer is not JSON".to_owned())?;
-        if let Some(error) = answer.get("error") {
+        // JSON-RPC 2.0 has no `error` beside a result; some nodes send null.
+        if let Some(error) = answer.get("error").filter(|error| !error.is_null()) {
             return Err(self.error_reason(error));
         }
         answer
