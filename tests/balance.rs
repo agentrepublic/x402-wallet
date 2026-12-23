@@ -467,6 +467,53 @@ fn access_keys_of_an_endpoint_never_reach_the_output() {
 }
 
 #[test]
+fn an_access_key_that_a_node_repeats_in_any_form_is_not_printed() {
+    let scratch = Scratch::new("rpc-key-forms");
+    let (home, _) = new_wallet(&scratch);
+    let key = "k3y%2Bonly4t3st";
+    // The key as it was given, in another case, decoded, and cut short.
+    let forms = [key, "K3Y%2BONLY4T3ST", "k3y+only4t3st", "only4t"];
+    let said = Arc::new(Mutex::new(""));
+    let node = Stub::chain(8453, {
+        let said = Arc::clone(&said);
+        move |_| Reply::Error(-32000, format!("invalid api key {}", said.lock().unwrap()))
+    });
+    let host = format!("127.0.0.1:{}", node.port());
+    for url in [
+        format!("http://{host}/v2/{key}"),
+        format!("http://{host}/{key}/"),
+        format!("http://{host}/?apikey={key}"),
+        format!("http://{host}?{key}"),
+        format!("http://{host}/#{key}"),
+        format!("http://user:{key}@{host}/"),
+        format!("http://{key}@{host}"),
+    ] {
+        for form in forms {
+            *said.lock().unwrap() = form;
+            let call = run_in(&home, &["balance", "--network", "base", "--rpc", &url]);
+            let reason = &call.error()["details"]["tried"][0]["reason"];
+            // The code of the error still tells what happened.
+            let reason = reason.as_str().unwrap();
+            assert!(reason.starts_with("JSON-RPC error -32000"), "{reason}");
+            for text in [&call.stdout, &call.stderr] {
+                assert!(
+                    !text.to_lowercase().contains("only4t"),
+                    "{url}, {form}: {text}"
+                );
+            }
+        }
+    }
+    // Control: with nothing to hide in the URL, the same text is printed.
+    let url = format!("http://{host}/");
+    let call = run_in(&home, &["balance", "--network", "base", "--rpc", &url]);
+    assert!(
+        call.stdout.contains("invalid api key only4t"),
+        "{}",
+        call.stdout
+    );
+}
+
+#[test]
 fn the_wallet_key_never_reaches_the_output_or_a_node() {
     // A publicly known development key of the test node `anvil` (Foundry).
     const KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";

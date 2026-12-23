@@ -229,9 +229,8 @@ impl Reader<'_> {
             .ok_or_else(|| "the answer has neither result nor error".to_owned())
     }
 
-    /// The reason for a JSON-RPC `error` object. The message of the node
-    /// loses the URL of the endpoint and its parts, which may carry an
-    /// access key, before it is cut to the length a response may hold.
+    /// The reason for a JSON-RPC `error` object: its code, and the message
+    /// of the node when the URL of the endpoint cannot carry an access key.
     fn error_reason(&self, error: &Value) -> String {
         let code = match error.get("code").and_then(Value::as_i64) {
             Some(code) => code.to_string(),
@@ -241,8 +240,13 @@ impl Reader<'_> {
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let message = output::hide_rpc_url(message, self.url);
-        output::foreign_text(&format!("JSON-RPC error {code}: {message}"))
+        match output::text_of_node(message, self.url) {
+            Some(message) => output::foreign_text(&format!("JSON-RPC error {code}: {message}")),
+            None => format!(
+                "JSON-RPC error {code}; the text of the node is not shown, \
+                 because it may repeat an access key of the URL"
+            ),
+        }
     }
 }
 
