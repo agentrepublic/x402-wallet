@@ -4,6 +4,10 @@
 //! The key comes from the environment variable [`KEY_ENV`] when it is set,
 //! and otherwise from the file [`KEY_FILE`] in the data directory. The key
 //! itself never leaves this module: callers get the address only.
+//!
+//! Every buffer that holds the key here is overwritten with zeros when it is
+//! dropped, and so is the key inside `PrivateKeySigner`. The value that the
+//! operating system keeps in the environment of the process is out of reach.
 
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
@@ -12,6 +16,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use alloy_signer_local::PrivateKeySigner;
+use zeroize::Zeroizing;
 
 /// The environment variable that holds the key. When it is set, the key
 /// file is not used.
@@ -105,7 +110,7 @@ fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> KeyE
 /// network or writes anything.
 pub fn load(home: &Path, env_key: Option<OsString>) -> Result<Wallet, KeyError> {
     if let Some(value) = env_key {
-        return from_env(&value);
+        return from_env(value);
     }
     let file = home.join(KEY_FILE);
     match read_key_file(&file)? {
@@ -122,7 +127,7 @@ pub fn load(home: &Path, env_key: Option<OsString>) -> Result<Wallet, KeyError> 
 /// are flushed to disk.
 pub fn init(home: &Path, env_key: Option<OsString>) -> Result<Wallet, KeyError> {
     if let Some(value) = env_key {
-        return from_env(&value);
+        return from_env(value);
     }
     let created_home = create_home(home)?;
     let file = home.join(KEY_FILE);
@@ -153,11 +158,10 @@ pub fn init(home: &Path, env_key: Option<OsString>) -> Result<Wallet, KeyError> 
     Ok(file_wallet(&signer, created, exposed))
 }
 
-fn from_env(value: &OsString) -> Result<Wallet, KeyError> {
-    let signer = value
-        .to_str()
-        .and_then(parse_key)
-        .ok_or(KeyError::InvalidKeyInEnv)?;
+fn from_env(value: OsString) -> Result<Wallet, KeyError> {
+    // Takes over the buffer of the value, without a copy.
+    let bytes = Zeroizing::new(value.into_encoded_bytes());
+    let signer = parse_key_bytes(&bytes).ok_or(KeyError::InvalidKeyInEnv)?;
     Ok(Wallet {
         address: address_of(&signer),
         source: KeySource::Env,
@@ -179,6 +183,11 @@ fn address_of(signer: &PrivateKeySigner) -> String {
     signer.address().to_checksum(None)
 }
 
+/// Parses a key from bytes that must be UTF-8 text; see [`parse_key`].
+fn parse_key_bytes(bytes: &[u8]) -> Option<PrivateKeySigner> {
+    std::str::from_utf8(bytes).ok().and_then(parse_key)
+}
+
 /// Parses a key: 64 hexadecimal digits with or without `0x`, with white
 /// space around them ignored. Returns `None` for anything else, and for a
 /// number that is not a valid secp256k1 private key (zero, or not below
@@ -189,30 +198,36 @@ fn parse_key(text: &str) -> Option<PrivateKeySigner> {
     if digits.len() != KEY_DIGITS || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let mut bytes = [0u8; KEY_DIGITS / 2];
+    let mut bytes = Zeroizing::new([0u8; KEY_DIGITS / 2]);
     let (pairs, _) = digits.as_bytes().as_chunks::<2>();
     for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
         let high = char::from(*high).to_digit(16)?;
         let low = char::from(*low).to_digit(16)?;
         *byte = u8::try_from(high * 16 + low).ok()?;
     }
-    PrivateKeySigner::from_slice(&bytes).ok()
+    PrivateKeySigner::from_slice(bytes.as_slice()).ok()
 }
 
 /// Reads the key file. Returns `None` when it does not exist.
 fn read_key_file(file: &Path) -> Result<Option<PrivateKeySigner>, KeyError> {
-    let text = match fs::read(file) {
-        Ok(bytes) => bytes,
+    let bytes = match fs::read(file) {
+        Ok(bytes) => Zeroizing::new(bytes),
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io_error("read the key file", file)(error)),
     };
-    let signer = std::str::from_utf8(&text)
-        .ok()
-        .and_then(parse_key)
-        .ok_or_else(|| KeyError::InvalidKeyInFile {
-            file: file.to_path_buf(),
-        })?;
+    let signer = parse_key_bytes(&bytes).ok_or_else(|| KeyError::InvalidKeyInFile {
+        file: file.to_path_buf(),
+    })?;
     Ok(Some(signer))
+}
+
+/// The directory that holds `path`. The parent of a relative path with one
+/// component is empty; the directory is then the current one.
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 /// Creates the data directory with mode 0700 unless it exists. Returns
@@ -223,9 +238,7 @@ fn create_home(home: &Path) -> Result<bool, KeyError> {
             // The umask can clear bits of the mode given to mkdir.
             fs::set_permissions(home, Permissions::from_mode(DIR_MODE))
                 .map_err(io_error("set the mode of the data directory", home))?;
-            if let Some(parent) = home.parent() {
-                sync_dir(parent)?;
-            }
+            sync_dir(parent_dir(home))?;
             Ok(true)
         }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -251,10 +264,10 @@ fn create_home(home: &Path) -> Result<bool, KeyError> {
 /// final name. A link, unlike a rename, fails when the name exists, so the
 /// first key stays and every call reads that one.
 fn create_key_file(home: &Path, file: &Path) -> Result<Option<PrivateKeySigner>, KeyError> {
-    let mut random = [0u8; KEY_DIGITS / 2 + 8];
+    let mut random = Zeroizing::new([0u8; KEY_DIGITS / 2 + 8]);
     let source = Path::new("/dev/urandom");
     File::open(source)
-        .and_then(|mut device| device.read_exact(&mut random))
+        .and_then(|mut device| device.read_exact(random.as_mut_slice()))
         .map_err(io_error("read random bytes from", source))?;
     let (key, suffix) = random.split_at(KEY_DIGITS / 2);
     // Zero and numbers not below the order of the curve are not keys; the
@@ -268,7 +281,9 @@ fn create_key_file(home: &Path, file: &Path) -> Result<Option<PrivateKeySigner>,
         ),
     })?;
 
-    let mut text = String::from("0x");
+    // Room for the whole text: a string that grows leaves copies behind.
+    let mut text = Zeroizing::new(String::with_capacity("0x\n".len() + KEY_DIGITS));
+    text.push_str("0x");
     push_hex(&mut text, key);
     text.push('\n');
     let mut name = String::from(".key.");
@@ -399,6 +414,21 @@ mod tests {
         for text in &rejected {
             assert!(parse_key(text).is_none(), "{text:?}");
         }
+    }
+
+    #[test]
+    fn parent_of_a_one_component_path_is_the_current_directory() {
+        for (path, parent) in [
+            ("wallet", "."),
+            ("dir/wallet", "dir"),
+            ("./wallet", "."),
+            ("/wallet", "/"),
+            ("/dir/wallet", "/dir"),
+        ] {
+            assert_eq!(parent_dir(Path::new(path)), Path::new(parent), "{path}");
+        }
+        // What `create_home` does with it: the directory can be flushed.
+        sync_dir(parent_dir(Path::new("wallet"))).unwrap();
     }
 
     #[test]

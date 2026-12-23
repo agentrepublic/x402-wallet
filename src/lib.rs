@@ -7,6 +7,8 @@ pub mod chains;
 pub mod cli;
 pub mod keys;
 pub mod output;
+pub mod rpc;
+pub mod usdc;
 
 /// Facts about this build, recorded at compile time.
 pub mod build_info {
