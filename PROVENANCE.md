@@ -14,8 +14,8 @@ this table.
 | `LICENSE-APACHE` | none |
 | `LICENSE-MIT` | none |
 | `.gitignore` | none |
-| `Cargo.toml` | package name, version, description and repository; the dependencies that only the commands not yet ported use (`alloy-consensus`, `alloy-signer`) and the crates.io keywords and categories are left out; `zeroize` is a new direct dependency; the comment on `ureq` is new |
-| `Cargo.lock` | pruned by Cargo to the packages that the remaining dependencies need; every package has the same version and checksum as in the source lock file |
+| `Cargo.toml` | package name, version, description and repository; the dependencies that only the commands not yet ported use (`alloy-consensus`, `alloy-signer`) and the crates.io keywords and categories are left out; `zeroize` is a new direct dependency |
+| `Cargo.lock` | only the entry of this package differs: its name, version and direct dependencies; every other package has the same version and checksum as in the source lock file |
 | `build.rs` | names of the two environment variables that carry the target and the commit |
 | `src/main.rs` | crate name |
 | `src/lib.rs` | crate name and environment variable names; only the `chains`, `cli`, `keys`, `output` and `rpc` modules, and the new `usdc` module; the revision of the x402 specification in `build_info` is new |
