@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, U256};
 use clap::error::ErrorKind;
@@ -11,9 +12,11 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Value, json};
 
 use crate::build_info;
-use crate::chains::NETWORKS;
+use crate::chains::{self, NETWORKS, Network, Route, USDC_DECIMALS};
 use crate::keys::{self, KeyError, Wallet};
 use crate::output::{self, ErrorCode, Failure, Response, Warning, WarningCode};
+use crate::rpc::RpcError;
+use crate::usdc;
 
 const NAME: &str = "x402-wallet";
 
@@ -25,6 +28,42 @@ const HOME_DIR_NAME: &str = ".x402-wallet";
 
 /// The note of `address` on what to send to the wallet.
 const FUNDING_NOTE: &str = "Send only USDC on Base. ETH is not needed.";
+
+/// The time of a whole call, in seconds, when `--timeout` is not given.
+const DEFAULT_TIMEOUT_SECS: &str = "90";
+
+/// The longest `--timeout`, in seconds: one day.
+const MAX_TIMEOUT_SECS: u64 = 86_400;
+
+/// How often a waiting call reads the balance again.
+const POLL_PERIOD: Duration = Duration::from_secs(3);
+
+/// The hint of `RPC_UNAVAILABLE`.
+const RPC_HINT: &str = "pass your own endpoint with --rpc URL";
+
+fn network_arg() -> Arg {
+    Arg::new("network")
+        .long("network")
+        .value_name("N")
+        .help("The network: base, base-sepolia, eip155:8453 or eip155:84532")
+}
+
+fn rpc_arg() -> Arg {
+    Arg::new("rpc")
+        .long("rpc")
+        .value_name("URL")
+        .requires("network")
+        .help("An http or https RPC endpoint that replaces the endpoints of the network")
+}
+
+fn timeout_arg() -> Arg {
+    Arg::new("timeout")
+        .long("timeout")
+        .value_name("SEC")
+        .default_value(DEFAULT_TIMEOUT_SECS)
+        .value_parser(clap::value_parser!(u64).range(1..=MAX_TIMEOUT_SECS))
+        .help("The time of the whole call in seconds, 1 to 86400")
+}
 
 /// The command-line definition. `--help` and `schema` are both generated
 /// from it, so they describe the same flags.
@@ -61,6 +100,28 @@ pub fn command() -> Command {
             keys::KEY_ENV
         )))
         .subcommand(
+            Command::new("balance")
+                .about("Print the USDC balance of the wallet: without --network, on every network")
+                .arg(network_arg())
+                .arg(
+                    Arg::new("wait")
+                        .long("wait")
+                        .action(ArgAction::SetTrue)
+                        .requires_all(["network", "min"])
+                        .help("Wait until the balance reaches --min, or --timeout runs out"),
+                )
+                .arg(
+                    Arg::new("min")
+                        .long("min")
+                        .value_name("AMOUNT")
+                        .requires_all(["network", "wait"])
+                        .allow_hyphen_values(true)
+                        .help("The balance to wait for, in USDC, such as 1.5"),
+                )
+                .arg(rpc_arg())
+                .arg(timeout_arg()),
+        )
+        .subcommand(
             Command::new("version").about("Print the version, target and commit of this build"),
         )
         .subcommand(Command::new("schema").about(
@@ -93,6 +154,7 @@ where
         (Some(("schema", _)), false) => Response::success(schema()),
         (Some(("init", sub)), false) => wallet_command(sub, keys::init, true),
         (Some(("address", sub)), false) => address(sub),
+        (Some(("balance", sub)), false) => balance(sub),
         (Some(("help", help_matches)), false) => help(
             help_matches
                 .get_one::<String>("command")
@@ -205,7 +267,12 @@ fn wallet_data(
         data["created"] = json!(wallet.created);
     }
     let mut response = Response::success(data);
-    response.warnings = wallet
+    response.warnings = permission_warnings(&wallet);
+    Ok(response)
+}
+
+fn permission_warnings(wallet: &Wallet) -> Vec<Warning> {
+    wallet
         .exposed
         .iter()
         .map(|exposed| Warning {
@@ -217,8 +284,7 @@ fn wallet_data(
                 quoted = shell_quote(&exposed.path.display().to_string()),
             ),
         })
-        .collect();
-    Ok(response)
+        .collect()
 }
 
 /// `address`: the fields of [`wallet_data`], the networks with their USDC
@@ -243,6 +309,248 @@ fn address(matches: &ArgMatches) -> Response {
         data["funding_note"] = json!(FUNDING_NOTE);
     }
     response
+}
+
+/// `balance`: checks the arguments and the wallet before any request.
+fn balance(matches: &ArgMatches) -> Response {
+    match balance_request(matches) {
+        Ok(request) => {
+            let deadline = deadline(matches);
+            let mut response = match (request.route, request.min) {
+                (Some(route), Some(min)) => wait_for_balance(&route, request.owner, min, deadline),
+                (Some(route), None) => balance_on(&route, request.owner, deadline),
+                (None, _) => {
+                    let routes: Vec<Route> = NETWORKS.iter().map(Route::from_table).collect();
+                    balances(&routes, request.owner, deadline)
+                }
+            };
+            response.warnings.extend(request.warnings);
+            response
+        }
+        Err(failure) => Response::failure(failure),
+    }
+}
+
+/// What a call of `balance` asks for.
+struct BalanceRequest {
+    /// The network and its endpoints; `None` for every network.
+    route: Option<Route>,
+    /// The balance to wait for, in minimal units; `None` without `--wait`.
+    min: Option<U256>,
+    owner: Address,
+    warnings: Vec<Warning>,
+}
+
+fn balance_request(matches: &ArgMatches) -> Result<BalanceRequest, Failure> {
+    let route = route(matches)?;
+    let min = match matches.get_one::<String>("min") {
+        Some(text) => Some(parse_amount(text, USDC_DECIMALS).ok_or_else(|| {
+            Failure::new(
+                ErrorCode::InvalidAmount,
+                format!(
+                    "--min must be a number above zero, such as 1.5, with at most \
+                     {USDC_DECIMALS} digits after the point"
+                ),
+                "write digits with an optional point; no sign, exponent, spaces or commas",
+            )
+        })?),
+        None => None,
+    };
+    let home = home(matches)?;
+    let wallet = keys::load(&home, std::env::var_os(keys::KEY_ENV)).map_err(key_failure)?;
+    let owner = parse_address(&wallet.address).ok_or_else(|| {
+        Failure::new(
+            ErrorCode::Internal,
+            "the wallet address could not be read back",
+            "",
+        )
+    })?;
+    Ok(BalanceRequest {
+        route,
+        min,
+        owner,
+        warnings: permission_warnings(&wallet),
+    })
+}
+
+/// The network and endpoints that `--network` and `--rpc` name, or `None`
+/// without `--network`.
+fn route(matches: &ArgMatches) -> Result<Option<Route>, Failure> {
+    let Some(text) = matches.get_one::<String>("network") else {
+        return Ok(None);
+    };
+    let network = chains::parse(text).ok_or_else(|| {
+        let known: Vec<&str> = NETWORKS.iter().map(|network| network.name).collect();
+        Failure::new(
+            ErrorCode::UnknownNetwork,
+            shown_argument(&format!("unknown network '{}'", shown_name(text))),
+            format!("known networks: {}", known.join(", ")),
+        )
+    })?;
+    let mut route = Route::from_table(network);
+    if let Some(url) = matches.get_one::<String>("rpc") {
+        if output::rpc_endpoint_for_display(url).is_none() {
+            return Err(Failure::new(
+                ErrorCode::Usage,
+                "--rpc must be an http or https URL with a host",
+                format!("run: {NAME} balance --help"),
+            ));
+        }
+        route.endpoints = vec![url.clone()];
+    }
+    Ok(Some(route))
+}
+
+/// The deadline of the whole call, from `--timeout`.
+fn deadline(matches: &ArgMatches) -> Instant {
+    let seconds = matches
+        .get_one::<u64>("timeout")
+        .copied()
+        .expect("--timeout has a default value");
+    Instant::now() + Duration::from_secs(seconds)
+}
+
+/// The failure of reading `network`.
+fn rpc_failure(network: &Network, error: RpcError) -> Failure {
+    match error {
+        RpcError::Unavailable { tried } => {
+            let mut failure = Failure::new(
+                ErrorCode::RpcUnavailable,
+                format!("no RPC endpoint of {} gave a usable answer", network.name),
+                RPC_HINT,
+            );
+            let tried: Vec<Value> = tried
+                .into_iter()
+                .map(|tried| json!({"host": tried.host, "reason": tried.reason}))
+                .collect();
+            failure.details.insert("tried".to_owned(), json!(tried));
+            failure
+        }
+        RpcError::WrongChain { host, reported } => {
+            let mut failure = Failure::new(
+                ErrorCode::WrongChain,
+                format!(
+                    "the RPC endpoint {host} serves chain {reported}, not {} ({})",
+                    network.chain_id, network.name
+                ),
+                "pass an endpoint of this network with --rpc URL, or the matching --network",
+            );
+            failure.details.insert("host".to_owned(), json!(host));
+            failure
+                .details
+                .insert("reported_chain_id".to_owned(), json!(reported));
+            failure
+        }
+    }
+}
+
+/// The entry of a network in an answer of `balance`.
+fn balance_entry(network: &Network, units: U256) -> Value {
+    json!({"network": network.caip2(), "balance": usdc::amount(network, units)})
+}
+
+/// The balance on one network.
+fn balance_on(route: &Route, owner: Address, deadline: Instant) -> Response {
+    match usdc::balance(&mut route.client(deadline), route.network, owner) {
+        Ok(units) => Response::success(json!({
+            "address": owner.to_checksum(None),
+            "networks": [balance_entry(route.network, units)],
+        })),
+        Err(error) => Response::failure(rpc_failure(route.network, error)),
+    }
+}
+
+/// The balances on several networks, read at the same time. A network that
+/// fails gets `error` instead of `balance`; the call fails only when every
+/// network fails.
+pub fn balances(routes: &[Route], owner: Address, deadline: Instant) -> Response {
+    let results: Vec<Result<U256, RpcError>> = std::thread::scope(|scope| {
+        let reads: Vec<_> = routes
+            .iter()
+            .map(|route| {
+                scope
+                    .spawn(move || usdc::balance(&mut route.client(deadline), route.network, owner))
+            })
+            .collect();
+        reads
+            .into_iter()
+            .map(|read| {
+                read.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    let any_answer = results.iter().any(Result::is_ok);
+    let entries: Vec<Value> = routes
+        .iter()
+        .zip(results)
+        .map(|(route, result)| match result {
+            Ok(units) => balance_entry(route.network, units),
+            Err(error) => json!({
+                "network": route.network.caip2(),
+                "error": rpc_failure(route.network, error).body(),
+            }),
+        })
+        .collect();
+    if any_answer {
+        return Response::success(json!({
+            "address": owner.to_checksum(None),
+            "networks": entries,
+        }));
+    }
+    let mut failure = Failure::new(
+        ErrorCode::RpcUnavailable,
+        "no network gave a balance; details.networks has the reason of each",
+        "pass your own endpoint with --network N --rpc URL",
+    );
+    failure
+        .details
+        .insert("networks".to_owned(), json!(entries));
+    Response::failure(failure)
+}
+
+/// Sleeps until the next poll. Returns `false` when the deadline has
+/// passed, so that no new request starts.
+fn pause(deadline: Instant) -> bool {
+    std::thread::sleep(POLL_PERIOD.min(deadline.saturating_duration_since(Instant::now())));
+    Instant::now() < deadline
+}
+
+/// `balance --wait`: reads the balance until it reaches `min` or the
+/// deadline passes. A failed read does not end the wait; the call fails with
+/// `RPC_UNAVAILABLE` only when no read gave a balance. An endpoint of
+/// another chain ends it at once.
+fn wait_for_balance(route: &Route, owner: Address, min: U256, deadline: Instant) -> Response {
+    let network = route.network;
+    let mut client = route.client(deadline);
+    let answer = |units: U256| {
+        Response::success(json!({
+            "address": owner.to_checksum(None),
+            "networks": [balance_entry(network, units)],
+            "wait": {"reached": units >= min, "min": usdc::amount(network, min)},
+        }))
+    };
+    let mut last = usdc::balance(&mut client, network, owner);
+    loop {
+        match last {
+            Ok(units) if units >= min => return answer(units),
+            Err(error @ RpcError::WrongChain { .. }) => {
+                return Response::failure(rpc_failure(network, error));
+            }
+            Ok(_) | Err(RpcError::Unavailable { .. }) => {}
+        }
+        if !pause(deadline) {
+            return match last {
+                Ok(units) => answer(units),
+                Err(error) => Response::failure(rpc_failure(network, error)),
+            };
+        }
+        match usdc::balance(&mut client, network, owner) {
+            // A balance that was read stays the last known one.
+            Err(RpcError::Unavailable { .. }) if last.is_ok() => {}
+            next => last = next,
+        }
+    }
 }
 
 /// `text` as one shell word: in single quotes, each `'` written as `'\''`.
@@ -369,10 +677,20 @@ pub fn schema() -> Value {
         "commands": commands,
         "errors": errors,
         "warnings": WarningCode::ALL,
-        // This build makes no network request and enforces no bound yet;
-        // the two entries describe what the build does, so they are empty.
-        "networks": [],
+        "networks": NETWORKS.iter().map(network_schema).collect::<Vec<_>>(),
+        // This build enforces no spending limit yet.
         "limits": {},
+    })
+}
+
+fn network_schema(network: &Network) -> Value {
+    json!({
+        "name": network.name,
+        "network": network.caip2(),
+        "chain_id": network.chain_id,
+        "usdc": network.usdc,
+        "domain": {"name": network.domain_name, "version": network.domain_version},
+        "explorer": network.explorer,
     })
 }
 

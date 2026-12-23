@@ -7,6 +7,8 @@
 // Each test file uses its own part of these helpers.
 #![allow(dead_code)]
 
+pub mod stub;
+
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -68,7 +70,7 @@ impl Drop for Scratch {
     }
 }
 
-/// The proxy variables that HTTP clients read.
+/// The proxy variables that the HTTP client of the binary reads.
 pub const PROXY_VARIABLES: [&str; 6] = [
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -77,6 +79,36 @@ pub const PROXY_VARIABLES: [&str; 6] = [
     "https_proxy",
     "all_proxy",
 ];
+
+/// A command of the binary with `args`, without the key variable and
+/// without proxy variables, so that local test endpoints are reached
+/// directly.
+pub fn command<I, S>(args: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut process = Command::new(BINARY);
+    process.args(args).env_remove("X402_WALLET_KEY");
+    for name in PROXY_VARIABLES {
+        process.env_remove(name);
+    }
+    process
+}
+
+/// Creates a wallet in a new data directory of `scratch`; returns the
+/// directory and the address.
+pub fn new_wallet(scratch: &Scratch) -> (PathBuf, String) {
+    let home = scratch.home("wallet");
+    let call = run_command(command(["init", "--home"]).arg(&home));
+    let address = call.data()["address"].as_str().unwrap().to_owned();
+    (home, address)
+}
+
+/// Runs the binary with `args` and `--home <home>`.
+pub fn run_in<S: AsRef<OsStr>>(home: &Path, args: &[S]) -> Call {
+    run_command(command(args).arg("--home").arg(home))
+}
 
 /// The path of the built binary.
 pub const BINARY: &str = env!("CARGO_BIN_EXE_x402-wallet");

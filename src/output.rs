@@ -48,6 +48,11 @@ code_list! {
         IoError,
         NoWallet,
         InvalidKey,
+        UnknownNetwork,
+        InvalidAmount,
+        InvalidAddress,
+        RpcUnavailable,
+        WrongChain,
     }
 }
 
@@ -66,7 +71,12 @@ impl ErrorCode {
             | ErrorCode::Internal
             | ErrorCode::IoError
             | ErrorCode::NoWallet
-            | ErrorCode::InvalidKey => false,
+            | ErrorCode::InvalidKey
+            | ErrorCode::UnknownNetwork
+            | ErrorCode::InvalidAmount
+            | ErrorCode::InvalidAddress
+            | ErrorCode::WrongChain => false,
+            ErrorCode::RpcUnavailable => true,
         }
     }
 }
@@ -94,6 +104,17 @@ impl Failure {
             message: message.into(),
             hint: hint.into(),
             details: Map::new(),
+        }
+    }
+
+    /// The `error` object of this failure in an envelope.
+    pub fn body(&self) -> impl Serialize + '_ {
+        ErrorBody {
+            code: self.code,
+            message: &self.message,
+            hint: &self.hint,
+            retryable: self.code.retryable(),
+            details: &self.details,
         }
     }
 }
@@ -134,13 +155,7 @@ impl Response {
             },
             Err(failure) => Envelope::Failure {
                 ok: false,
-                error: ErrorBody {
-                    code: failure.code,
-                    message: &failure.message,
-                    hint: &failure.hint,
-                    retryable: failure.code.retryable(),
-                    details: &failure.details,
-                },
+                error: failure.body(),
                 warnings: &self.warnings,
             },
         }
@@ -149,7 +164,7 @@ impl Response {
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum Envelope<'a> {
+enum Envelope<'a, E> {
     Success {
         ok: bool,
         data: &'a Value,
@@ -157,7 +172,7 @@ enum Envelope<'a> {
     },
     Failure {
         ok: bool,
-        error: ErrorBody<'a>,
+        error: E,
         warnings: &'a [Warning],
     },
 }
@@ -264,6 +279,12 @@ pub fn rpc_endpoint_for_display(url: &str) -> Option<String> {
         return None;
     }
     Some(format!("{scheme}://{host}"))
+}
+
+/// The scheme and host of an RPC URL, or a fixed text for a URL that has
+/// none.
+pub fn rpc_host(url: &str) -> String {
+    rpc_endpoint_for_display(url).unwrap_or_else(|| "an invalid endpoint".to_owned())
 }
 
 /// Removes an RPC URL from text that a node sent: the whole `url` becomes

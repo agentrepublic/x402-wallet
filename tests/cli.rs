@@ -165,7 +165,7 @@ fn schema_lists_every_flag_that_help_shows() {
         .collect();
     assert_eq!(
         names,
-        BTreeSet::from(["address", "help", "init", "schema", "version"])
+        BTreeSet::from(["address", "balance", "help", "init", "schema", "version"])
     );
     for command in commands {
         let name = command["name"].as_str().unwrap();
@@ -190,10 +190,35 @@ fn schema_lists_error_codes_with_retryable() {
             {"code": "IO_ERROR", "retryable": false},
             {"code": "NO_WALLET", "retryable": false},
             {"code": "INVALID_KEY", "retryable": false},
+            {"code": "UNKNOWN_NETWORK", "retryable": false},
+            {"code": "INVALID_AMOUNT", "retryable": false},
+            {"code": "INVALID_ADDRESS", "retryable": false},
+            {"code": "RPC_UNAVAILABLE", "retryable": true},
+            {"code": "WRONG_CHAIN", "retryable": false},
         ])
     );
     assert_eq!(schema["warnings"], json!(["INSECURE_PERMISSIONS"]));
-    assert_eq!(schema["networks"], json!([]));
+    assert_eq!(
+        schema["networks"],
+        json!([
+            {
+                "name": "base",
+                "network": "eip155:8453",
+                "chain_id": 8453,
+                "usdc": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                "domain": {"name": "USD Coin", "version": "2"},
+                "explorer": "https://basescan.org/tx/",
+            },
+            {
+                "name": "base-sepolia",
+                "network": "eip155:84532",
+                "chain_id": 84532,
+                "usdc": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+                "domain": {"name": "USDC", "version": "2"},
+                "explorer": "https://sepolia.basescan.org/tx/",
+            },
+        ])
+    );
     assert_eq!(schema["limits"], json!({}));
     assert_eq!(schema["name"], "x402-wallet");
     assert_eq!(schema["version"], env!("CARGO_PKG_VERSION"));
@@ -213,6 +238,10 @@ fn usage_errors_do_not_repeat_the_secrets_of_a_url() {
         vec![
             "version".to_owned(),
             format!("https://rpc.example.org/?auth={key}"),
+        ],
+        vec![
+            "balance".to_owned(),
+            format!("https://user:{key}@rpc.example.org/v2/{key}"),
         ],
     ] {
         // Control: the arguments carry the key, so its absence below means something.

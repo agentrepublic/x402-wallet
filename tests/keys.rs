@@ -3,12 +3,13 @@
 mod common;
 
 use std::fs;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use common::{BINARY, Call, PROXY_VARIABLES, Scratch, check_output, run_command};
+use common::{BINARY, Call, PROXY_VARIABLES, Scratch, check_output, command, run_command};
 use serde_json::Value;
 
 const KEY_ENV: &str = "X402_WALLET_KEY";
@@ -546,11 +547,13 @@ fn permission_warnings_give_a_shell_command_that_works_for_any_path() {
 fn missing_wallet_and_unusable_paths_are_reported_with_their_codes() {
     let scratch = Scratch::new("errors");
 
-    let none = call("address", &scratch.home("none"), None);
-    assert_eq!(none.error()["code"], "NO_WALLET");
-    assert_eq!(none.error()["hint"], "run: x402-wallet init");
-    // Asking for a missing wallet creates nothing.
-    assert!(!scratch.home("none").exists());
+    for command in ["address", "balance"] {
+        let none = call(command, &scratch.home("none"), None);
+        assert_eq!(none.error()["code"], "NO_WALLET", "{command}");
+        assert_eq!(none.error()["hint"], "run: x402-wallet init", "{command}");
+        // Asking for a missing wallet creates nothing.
+        assert!(!scratch.home("none").exists(), "{command}");
+    }
     let empty = scratch.home("empty");
     fs::create_dir_all(&empty).unwrap();
     set_mode(&empty, 0o700);
@@ -658,8 +661,26 @@ fn address_makes_no_network_request() {
         );
         assert_eq!(connections(), 0, "{command}");
     }
-    // Control: a connection to the proxy address is counted.
-    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    assert_eq!(connections(), 1);
+    // Control: a command that does read the network connects to the proxy.
+    let mut process = command(["balance", "--network", "base"]);
+    process.args(["--rpc", "http://rpc.invalid/", "--timeout", "5"]);
+    process.arg("--home").arg(&home);
+    for name in PROXY_VARIABLES {
+        process.env(name, &proxy);
+    }
+    let child = process
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary starts");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut reached = 0;
+    while reached == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        // Each accepted connection is closed at once, which ends the request.
+        reached = connections();
+    }
+    let read = check_output(child.wait_with_output().expect("the binary ends"));
+    assert_eq!(reached, 1);
+    assert_eq!(read.error()["code"], "RPC_UNAVAILABLE");
 }
