@@ -90,7 +90,7 @@ where
 {
     let mut process = Command::new(BINARY);
     process.args(args).env_remove("X402_WALLET_KEY");
-    for name in PROXY_VARIABLES {
+    for name in PROXY_VARIABLES.iter().chain(&["NO_PROXY", "no_proxy"]) {
         process.env_remove(name);
     }
     process

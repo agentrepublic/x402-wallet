@@ -648,8 +648,9 @@ fn address_makes_no_network_request() {
         }
         count
     };
-    for command in ["address", "init"] {
-        let mut process = wallet(command, &home, None);
+    for subcommand in ["address", "init"] {
+        let mut process = command([subcommand, "--home"]);
+        process.arg(&home);
         for name in PROXY_VARIABLES {
             process.env(name, &proxy);
         }
@@ -657,9 +658,9 @@ fn address_makes_no_network_request() {
         assert_eq!(
             shown.data()["address"],
             created.data()["address"],
-            "{command}"
+            "{subcommand}"
         );
-        assert_eq!(connections(), 0, "{command}");
+        assert_eq!(connections(), 0, "{subcommand}");
     }
     // Control: a command that does read the network connects to the proxy.
     let mut process = command(["balance", "--network", "base"]);

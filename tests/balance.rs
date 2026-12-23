@@ -616,9 +616,7 @@ fn socks_proxies_from_the_environment_are_used_not_bypassed() {
             process
                 .arg("--home")
                 .arg(&home)
-                .env(variable, format!("{scheme}://{proxy}"))
-                .env_remove("NO_PROXY")
-                .env_remove("no_proxy");
+                .env(variable, format!("{scheme}://{proxy}"));
             let call = run_command(&mut process);
             assert_eq!(
                 call.error()["code"],
